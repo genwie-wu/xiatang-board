@@ -32,6 +32,11 @@ const DEFAULT_SETTINGS = {
   splitCount: 2, // 盈餘均分人數
   editorName: "曼達",
   ownerName: "浚瑋",
+  // 上線星期：依「從哪天起」分段；同一天只用最後一段
+  releaseSchedule: [
+    { from: "2000-01-01", weekday: 3, time: "00:00" },
+    { from: "2026-12-10", weekday: 4, time: "12:00" },
+  ],
   calendarId: "174db69e81a29aef51dc9cdefeb584fb646a8e19824be5309a061966faad6275@group.calendar.google.com",
 };
 const WD = ["日", "一", "二", "三", "四", "五", "六"];
@@ -55,12 +60,37 @@ const ymLabel = (ym) => { const [y, m] = ym.split("-"); return `${y} 年 ${+m} �
 const ymOf = (s) => s.slice(0, 7);
 const shiftYm = (ym, n) => { const [y, m] = ym.split("-").map(Number); const d = new Date(Date.UTC(y, m - 1 + n, 1)); return fmtD(d).slice(0, 7); };
 const daysBetween = (a, b) => Math.round((parseD(b) - parseD(a)) / 86400000);
-function wednesdaysInRange(start, end) {
+// 現在的台北時間 "YYYY-MM-DD HH:MM"
+const nowStr = () => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date()).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
+};
+/* 上線星期規則（在 S 宣告之後才會被呼叫） */
+function releaseRules() {
+  const r = Array.isArray(S.settings.releaseSchedule) && S.settings.releaseSchedule.length ? S.settings.releaseSchedule : DEFAULT_SETTINGS.releaseSchedule;
+  return [...r].filter((x) => x && x.from).sort((a, b) => a.from.localeCompare(b.from));
+}
+function ruleFor(date) {
+  const rules = releaseRules();
+  let hit = rules[0];
+  for (const r of rules) if (r.from <= date) hit = r;
+  return hit;
+}
+const isReleaseDay = (date) => weekday(date) === num(ruleFor(date).weekday);
+const airTimeOf = (date) => ruleFor(date).time || "00:00";
+const wdName = (w) => "星期" + WD[num(w)];
+const ruleLabel = (r) => `每週${WD[num(r.weekday)]} ${r.time || "00:00"} 上線`;
+const currentRule = () => ruleFor(todayStr());
+function releaseDaysInRange(start, end) {
   const out = [];
-  let d = start;
-  while (weekday(d) !== 3) d = addDays(d, 1);
-  for (; d <= end; d = addDays(d, 7)) out.push(d);
+  for (let d = start; d <= end; d = addDays(d, 1)) if (isReleaseDay(d)) out.push(d);
   return out;
+}
+/** 這天之後（含當天）的第一個上線日 */
+function nextReleaseDay(date) {
+  let d = date;
+  for (let i = 0; i < 14 && !isReleaseDay(d); i++) d = addDays(d, 1);
+  return d;
 }
 const monthRange = (ym) => { const start = ym + "-01"; const end = addDays(shiftYm(ym, 1) + "-01", -1); return [start, end]; };
 const qKeyOf = (s) => { const [y, m] = s.split("-").map(Number); return `${y}Q${Math.ceil(m / 3)}`; };
@@ -105,7 +135,7 @@ const ratio = () => num(S.settings.shareRatio) / 100;
    ========================================================= */
 const epsSorted = (d) => [...(d.episodes || [])].sort((a, b) => (a.airDate || "").localeCompare(b.airDate || ""));
 const epValue = (d) => (d.episodes?.length ? num(d.quote) / d.episodes.length : 0);
-const isAired = (ep) => ep.airDate && ep.airDate <= todayStr();
+const isAired = (ep) => !!ep.airDate && `${ep.airDate} ${airTimeOf(ep.airDate)}` <= nowStr();
 const dealAiredCount = (d) => (d.episodes || []).filter(isAired).length;
 const dealEnded = (d) => (d.episodes || []).length > 0 && dealAiredCount(d) === d.episodes.length;
 const dealFirstDate = (d) => epsSorted(d)[0]?.airDate || "9999-12-31";
@@ -249,7 +279,7 @@ function dealCard(d) {
   let nextHtml = "";
   if (next) {
     const i = eps.indexOf(next) + 1;
-    const tags = [`<span class="tag accent">下次上線 ${mdw(next.airDate)}・第 ${i}/${eps.length} 集</span>`];
+    const tags = [`<span class="tag accent">下次上線 ${mdw(next.airDate)} ${airTimeOf(next.airDate)}・第 ${i}/${eps.length} 集</span>`];
     const t = todayStr();
     for (const [k, label] of [["scriptDue", "口播稿"], ["roughCutDue", "初剪"]]) {
       if (next[k] && next[k] >= t) {
@@ -280,6 +310,7 @@ function renderHome() {
       <div><h1>${esc((S.user.displayName || "").split(" ")[0] || "嗨")}，你好</h1><div class="sub">今天是 ${mdw(todayStr())}</div></div>
       ${canEdit() ? `<button class="btn primary lg" id="new-deal">＋ 新增合作</button>` : ""}
     </div>
+    ${shiftBanner()}
     ${pushPrompt()}
     <div class="grid cols-2">
       <div class="stat-hero">
@@ -314,6 +345,7 @@ function renderHome() {
   $$("[data-deal]").forEach((el) => (el.onclick = () => (location.hash = "#deal/" + el.dataset.deal)));
   const nb = $("#new-deal"); if (nb) nb.onclick = () => openDealForm();
   bindPushPrompt();
+  bindShiftBanner();
 }
 
 /* =========================================================
@@ -335,13 +367,13 @@ function renderDeal(id) {
     const left = daysBetween(t, ep.airDate);
     return `<div class="card ep-card">
       <div class="ep-head"><span class="n">第 ${i + 1} 集</span>
-        <span class="tag ${aired ? "ok" : "accent"}">${aired ? "已上線" : left === 0 ? "今天上線" : `${left} 天後上線`}</span>
+        <span class="tag ${aired ? "ok" : "accent"}">${aired ? "已上線" : left === 0 ? `今天 ${airTimeOf(ep.airDate)} 上線` : `${left} 天後上線`}</span>
         ${ep.minutes ? `<span class="tag">口播 ${esc(ep.minutes)} 分鐘</span>` : ""}
       </div>
       <div class="timeline">
         <div><div class="k">口播稿截止</div><div class="v">${mdw(ep.scriptDue)}</div></div>
         <div><div class="k">初剪截止</div><div class="v">${mdw(ep.roughCutDue)}</div></div>
-        <div><div class="k">正式上線</div><div class="v">${mdw(ep.airDate)} 0:00</div></div>
+        <div><div class="k">正式上線</div><div class="v">${mdw(ep.airDate)} ${airTimeOf(ep.airDate)}</div></div>
       </div>
       <div class="infobox-head"><span class="small muted">資訊欄內容</span>${ep.infoText ? `<button class="btn sm" data-copy="${i}">複製</button>` : ""}</div>
       <div class="infobox">${ep.infoText ? esc(ep.infoText) : `<span class="muted">（尚未填寫）</span>`}</div>
@@ -463,7 +495,7 @@ function epEditor(ep, i) {
   return `<div class="ep-edit" data-ep="${i}" data-epid="${esc(ep.id || "")}">
     <div class="ep-edit-head"><span>第 ${i + 1} 集</span><button type="button" class="btn sm ghost danger" data-rm="${i}">移除</button></div>
     <div class="form-grid">
-      <div class="field"><label>正式上線日（週三 0:00）<span class="req">*</span></label><input type="date" class="input" name="airDate" value="${esc(ep.airDate || "")}"></div>
+      <div class="field"><label>正式上線日（${ruleLabel(currentRule()).replace(" 上線", "")}）<span class="req">*</span></label><input type="date" class="input" name="airDate" value="${esc(ep.airDate || "")}"></div>
       <div class="field"><label>口播分鐘數<span class="req">*</span></label><input type="number" step="0.5" min="0" class="input" name="minutes" value="${esc(ep.minutes ?? "")}" placeholder="例如 1.5"></div>
       <div class="field"><label>口播稿截止日<span class="req">*</span></label><input type="date" class="input" name="scriptDue" value="${esc(ep.scriptDue || "")}"></div>
       <div class="field"><label>初剪截止日<span class="req">*</span></label><input type="date" class="input" name="roughCutDue" value="${esc(ep.roughCutDue || "")}"></div>
@@ -506,7 +538,7 @@ function openDealForm(deal) {
     $("#add-ep", root).onclick = () => {
       snapshotTop(); eps = readEps();
       const last = eps[eps.length - 1];
-      const nextAir = last?.airDate ? addDays(last.airDate, 7) : "";
+      const nextAir = last?.airDate ? nextReleaseDay(addDays(last.airDate, 1)) : "";
       eps.push({ airDate: nextAir, minutes: last?.minutes || "", scriptDue: "", roughCutDue: "" });
       draw();
     };
@@ -538,7 +570,7 @@ function openDealForm(deal) {
       for (const [k, label] of [["airDate", "上線日"], ["minutes", "口播分鐘數"], ["scriptDue", "口播稿截止日"], ["roughCutDue", "初剪截止日"]]) {
         if (!ep[k]) { errs.push(`${n}：請填${label}`); mark($(`[name=${k}]`, el)); }
       }
-      if (ep.airDate && weekday(ep.airDate) !== 3) { errs.push(`${n}：上線日要是星期三（你選的是星期${WD[weekday(ep.airDate)]}）`); mark($("[name=airDate]", el)); }
+      if (ep.airDate && !isReleaseDay(ep.airDate)) { errs.push(`${n}：那段期間的上線日是${wdName(ruleFor(ep.airDate).weekday)}（你選的是星期${WD[weekday(ep.airDate)]}）`); mark($("[name=airDate]", el)); }
       if (ep.airDate && ep.scriptDue && ep.scriptDue >= ep.airDate) { errs.push(`${n}：口播稿截止日要早於上線日`); mark($("[name=scriptDue]", el)); }
       if (ep.airDate && ep.roughCutDue && ep.roughCutDue >= ep.airDate) { errs.push(`${n}：初剪截止日要早於上線日`); mark($("[name=roughCutDue]", el)); }
     });
@@ -558,7 +590,7 @@ function openDealForm(deal) {
       }
     }
     if (clashes.length) {
-      const ok = await confirmBox("這些週三已經有別的業配", esc(clashes.join("、")) + "<br>仍要儲存嗎？", "仍要儲存");
+      const ok = await confirmBox("這些上線日已經有別的業配", esc(clashes.join("、")) + "<br>仍要儲存嗎？", "仍要儲存");
       if (!ok) return;
     }
     const btn = $("#save", root); btn.disabled = true; btn.textContent = "儲存中…";
@@ -601,11 +633,11 @@ function renderSchedule() {
   const [s, e] = monthRange(ym);
   const t = todayStr();
   const eps = allEpisodes();
-  const weds = wednesdaysInRange(s, e);
+  const weds = releaseDaysInRange(s, e);
   const rows = weds.map((w) => {
     const items = eps.filter((x) => x.ep.airDate === w);
     return `<div class="card sched-row ${w < t ? "past" : ""} ${w === t ? "today" : ""}">
-      <div class="d"><div class="md">${md(w)}</div><div class="wd">星期三</div></div>
+      <div class="d"><div class="md">${md(w)}</div><div class="wd">${wdName(weekday(w))} ${airTimeOf(w)}</div></div>
       <div class="sched-items">${items.length ? items.map((x) => `<span class="sched-item" data-deal="${x.deal.id}">${esc(x.deal.brand)}<span class="ep">第 ${x.idx}/${x.total} 集</span></span>`).join("") : `<span class="none">無業配</span>`}</div>
     </div>`;
   }).join("");
@@ -616,7 +648,7 @@ function renderSchedule() {
   }
   dues.sort((a, b) => a.d.localeCompare(b.d));
   renderShell(`
-    <div class="page-head"><div><h1>節目排程</h1><div class="sub">每週三 0:00 上線</div></div>
+    <div class="page-head"><div><h1>節目排程</h1><div class="sub">${ruleLabel(currentRule())}</div></div>
       <div class="month-nav"><button class="btn sm" id="prev">‹</button><span class="label">${ymLabel(ym)}</span><button class="btn sm" id="next">›</button>
       ${ym !== ymOf(t) ? `<button class="btn sm ghost" id="thism">回本月</button>` : ""}</div></div>
     <div class="sched">${rows}</div>
@@ -683,7 +715,7 @@ function computePayroll(k) {
   const [s, e] = qRange(k);
   const r = ratio();
   const qd = S.quarters[k] || {};
-  const autoCount = wednesdaysInRange(s, e).length;
+  const autoCount = releaseDaysInRange(s, e).length;
   const episodeCount = qd.episodeCount ?? autoCount;
   const editFee = num(S.settings.editFee);
   const splitCount = Math.max(1, num(S.settings.splitCount) || 2);
@@ -787,7 +819,7 @@ function renderPayroll() {
         <tr class="calc-step"><td>1. 本季已入帳收入</td><td class="muted small">本季入帳的夏躺分潤加總（${c.incomeRows.length} 筆）</td><td class="num">${money(c.income)}</td></tr>
         <tr class="calc-step"><td>2. 剪輯費</td><td class="muted small">
           ${locked ? `${c.episodeCount} 集` : `<input class="inline-input" id="ep-count" type="number" min="0" value="${c.episodeCount}" style="width:70px"> 集`}
-          × ${money(c.editFee)}　<span>（本季週三共 ${live.autoCount} 個${(qd.episodeCount ?? null) !== null && !locked ? `，<a href="#" id="ep-reset">改回自動</a>` : ""}）</span></td><td class="num">− ${money(c.editTotal)}</td></tr>
+          × ${money(c.editFee)}　<span>（本季上線日共 ${live.autoCount} 個${(qd.episodeCount ?? null) !== null && !locked ? `，<a href="#" id="ep-reset">改回自動</a>` : ""}）</span></td><td class="num">− ${money(c.editTotal)}</td></tr>
         <tr class="calc-step"><td>3. 其他支出</td><td class="muted small">上方支出加總</td><td class="num">− ${money(c.expenses)}</td></tr>
         <tr class="calc-step"><td>4. 盈餘</td><td class="muted small">1 − 2 − 3</td><td class="num ${c.surplus < 0 ? "neg" : ""}">${money(c.surplus)}</td></tr>
         <tr class="calc-step"><td>5. 盈餘均分</td><td class="muted small">${c.surplus > 0 ? `盈餘 ÷ ${c.splitCount}` : `<span class="neg">盈餘不是正數，本季不分配</span>`}</td><td class="num">${c.surplus > 0 ? `各 ${money(c.share)}` : "—"}</td></tr>
@@ -837,6 +869,51 @@ function renderPayroll() {
 /* =========================================================
    管理（帳號、常用連結、設定）
    ========================================================= */
+function relRowHtml(r) {
+  return `<tr>
+    <td><input type="date" class="inline-input" name="from" value="${esc(r.from)}" style="width:160px"></td>
+    <td><select class="inline-input" name="weekday" style="width:110px">${WD.map((w, i) => `<option value="${i}" ${num(r.weekday) === i ? "selected" : ""}>星期${w}</option>`).join("")}</select></td>
+    <td><input type="time" class="inline-input" name="time" value="${esc(r.time || "00:00")}" style="width:120px"></td>
+    <td class="num"><button class="btn sm ghost danger" type="button" data-rel-del>刪除</button></td>
+  </tr>`;
+}
+
+/* 還沒上線、但上線日不在規定星期的集數（例如改成週四後，仍排在週三的業配） */
+function misplacedDeals() {
+  return S.deals.map((d) => ({ d, eps: (d.episodes || []).filter((ep) => ep.airDate && !isAired(ep) && !isReleaseDay(ep.airDate)) })).filter((x) => x.eps.length);
+}
+function shiftBanner() {
+  if (!isAdmin()) return "";
+  const list = misplacedDeals();
+  if (!list.length) return "";
+  const target = wdName(ruleFor(list[0].eps[0].airDate).weekday);
+  const detail = list.map(({ d, eps }) => `${esc(d.brand)}（${eps.map((e) => `${md(e.airDate)}→${md(nextReleaseDay(e.airDate))}`).join("、")}）`).join("；");
+  return `<div class="banner"><span>有 ${list.length} 筆合作還排在舊的上線日：${detail}。截止日不會變動。</span><button class="btn sm primary" id="shift-all">全部改到${target}</button></div>`;
+}
+function bindShiftBanner() {
+  const b = $("#shift-all");
+  if (!b) return;
+  b.onclick = async () => {
+    // 日曆授權要在按下按鈕的當下要
+    const tokenP = S.settings.calendarId ? getCalToken().catch((e) => ({ error: e })) : Promise.resolve(null);
+    b.disabled = true; b.textContent = "調整中…";
+    const list = misplacedDeals();
+    const token = await tokenP;
+    let calErrMsg = token?.error ? calErr(token.error) : "";
+    for (const { d } of list) {
+      const episodes = epsSorted({ episodes: (d.episodes || []).map((ep) => (ep.airDate && !isAired(ep) && !isReleaseDay(ep.airDate) ? { ...ep, airDate: nextReleaseDay(ep.airDate) } : ep)) });
+      const ref = doc(db, "deals", d.id);
+      await updateDoc(ref, { episodes, updatedBy: S.user.email, updatedAt: serverTimestamp() });
+      if (token && !token.error) {
+        const res = await syncCalendar({ ...d, episodes }, episodes, [], token);
+        await updateDoc(ref, { episodes: res.episodes });
+        if (res.errors.length && !calErrMsg) calErrMsg = res.errors[0];
+      }
+    }
+    toast(calErrMsg ? `已調整 ${list.length} 筆合作，但日曆沒有完全同步：${calErrMsg}` : `已調整 ${list.length} 筆合作${S.settings.calendarId ? "，日曆也已同步" : ""}`, !!calErrMsg);
+  };
+}
+
 function renderAdmin() {
   if (!isAdmin()) { location.hash = "#home"; return; }
   const users = [...S.users].sort((a, b) => (a.role === "pending" ? -1 : 0) - (b.role === "pending" ? -1 : 0) || (a.email || "").localeCompare(b.email || ""));
@@ -865,6 +942,15 @@ function renderAdmin() {
         <td class="num" style="white-space:nowrap"><a class="btn sm ghost" href="${esc(l.url)}" target="_blank" rel="noopener">開啟</a><button class="btn sm ghost danger" data-dellink="${l.id}">刪除</button></td></tr>`).join("") || `<tr><td colspan="4" class="muted">尚無連結</td></tr>`}
       </tbody></table></div>
       <p class="small muted">直接修改欄位，離開欄位時會自動儲存。</p>
+    </div>
+
+    <div class="section"><div class="section-title"><h2>上線星期</h2><button class="btn sm" id="rel-add" type="button">＋ 新增一段</button></div>
+      <div class="card table-wrap">
+        <table class="t"><thead><tr><th>從哪天起</th><th>每週幾</th><th>上線時間</th><th></th></tr></thead><tbody id="rel-rows">
+          ${releaseRules().map(relRowHtml).join("")}
+        </tbody></table>
+      </div>
+      <div class="btn-row" style="margin-top:10px"><button class="btn primary" type="button" id="rel-save">儲存上線星期</button><span class="small muted">現在：${ruleLabel(currentRule())}。舊的段落請保留，排程表與結算會依各段期間計算。</span></div>
     </div>
 
     <div class="section"><div class="section-title"><h2>設定</h2></div>
@@ -896,6 +982,23 @@ function renderAdmin() {
   $$("[data-dellink]").forEach((b) => (b.onclick = async () => {
     if (await confirmBox("刪除這個連結？", "", "刪除", true)) await deleteDoc(doc(db, "links", b.dataset.dellink));
   }));
+  const relBind = () => $$("[data-rel-del]").forEach((b) => (b.onclick = () => {
+    if ($$("#rel-rows tr").length <= 1) { toast("至少要有一段", true); return; }
+    b.closest("tr").remove();
+  }));
+  relBind();
+  $("#rel-add").onclick = () => {
+    $("#rel-rows").insertAdjacentHTML("beforeend", relRowHtml({ from: todayStr(), weekday: currentRule().weekday, time: currentRule().time }));
+    relBind();
+  };
+  $("#rel-save").onclick = async () => {
+    const rows = $$("#rel-rows tr").map((tr) => ({ from: $("[name=from]", tr).value, weekday: num($("[name=weekday]", tr).value), time: $("[name=time]", tr).value || "00:00" }));
+    if (rows.some((r) => !r.from)) { toast("每一段都要填「從哪天起」", true); return; }
+    if (new Set(rows.map((r) => r.from)).size !== rows.length) { toast("兩段不能從同一天開始", true); return; }
+    rows.sort((a, b) => a.from.localeCompare(b.from));
+    await setDoc(doc(db, "settings", "general"), { releaseSchedule: rows }, { merge: true });
+    toast("上線星期已儲存");
+  };
   $("#settings-form").onsubmit = async (e) => {
     e.preventDefault();
     const f = e.target.elements;
@@ -968,7 +1071,7 @@ async function syncCalendar(deal, episodes, removed, token) {
     const tag = sorted.length > 1 ? ` 第${i}集` : "";
     const ids = { ...(ep.cal || {}) };
     const specs = [
-      ["air", { summary: `【上線】${deal.brand}${tag}`, start: { date: ep.airDate }, end: { date: addDays(ep.airDate, 1) } }],
+      ["air", { summary: `【上線 ${airTimeOf(ep.airDate)}】${deal.brand}${tag}`, start: { date: ep.airDate }, end: { date: addDays(ep.airDate, 1) } }],
       ["script", { summary: `【口播稿截止】${deal.brand}${tag}`, start: { date: ep.scriptDue }, end: { date: addDays(ep.scriptDue, 1) } }],
       ["cut", { summary: `【初剪截止】${deal.brand}${tag}`, start: { date: ep.roughCutDue }, end: { date: addDays(ep.roughCutDue, 1) } }],
     ];
