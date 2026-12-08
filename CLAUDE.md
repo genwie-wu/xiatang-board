@@ -24,7 +24,7 @@
   - 本人才能做的事：登入、按 Google 彈出視窗（瀏覽器不讓 Claude 代點）、授予 IAM 角色（自動模式會擋）、建立或貼上金鑰、綁卡或升級方案。
   - 給 IAM 指令時，用 Cloud Shell 一次貼上整段 `gcloud` 指令最省事。
 - 要花錢的功能，先說明費用和設定方式。
-- Commit 訊息用中文，作者用 `genwie-wu <genwie@gmail.com>`。
+- Commit 訊息用中文，作者名稱用 `genwie-wu`，Email 用 GitHub 的 noreply 地址（`genwie-wu@users.noreply.github.com`）。
 
 ## 技術架構總覽
 
@@ -76,11 +76,11 @@ Cloud Functions（functions/，Node 22，第 2 代，asia-east1）
 7. **合作細節**：`renderDeal`。
 8. **發票與入帳**：`billingBlock`、`setInvoiced`、`setPaid`（還沒開發票就勾入帳會先跳提醒）、`bindBilling`。
 9. **新增 / 編輯合作**：`openDealForm`。驗證規則：
-   - 上線日必須是週三。
+   - 上線日必須是該期間規定的星期（`isReleaseDay`）；「＋新增一集」自動帶下一個上線日。
    - 截止日要早於上線日。
    - 同一週三撞期時跳確認。
    - 存檔前先取得日曆權杖，避免彈出視窗被擋。
-10. **排程表**：`renderSchedule` 列出該月每個週三（沒業配也列），以及本月截止事項。
+10. **排程表**：`renderSchedule` 列出該月每個上線日（依上線星期規則，沒業配也列），以及本月截止事項。
 11. **每月收入**：`renderIncome`。
 12. **季度薪資結算**：`computePayroll`、`payrollText`（給 LINE 用的明細）、`renderPayroll`。
 13. **管理**：`renderAdmin`，包含帳號身份、常用連結、設定。
@@ -123,12 +123,16 @@ Cloud Functions（functions/，Node 22，第 2 代，asia-east1）
 
 ## 重要的商業規則
 
-- **日期**：一律用台北時間的 `"YYYY-MM-DD"` 字串比較（`todayStr()`）。不要用 `Date` 物件比日期。
-- **上線**：節目每週三 0:00 上線。上線日當天就算「已上線」，也就是「結案」。
+- **日期**：一律用台北時間的 `"YYYY-MM-DD"` 字串比較（`todayStr()`；要比到分鐘用 `nowStr()` 的 `"YYYY-MM-DD HH:MM"`）。不要用 `Date` 物件比日期。
+- **上線星期**：存在 `settings.releaseSchedule`，是依「從哪天起」分段的清單（`{from, weekday(0=日), time}`），管理頁「上線星期」可編輯。
+  - 目前兩段：2026/12/9 以前每週三 0:00；2026/12/10 起每週四 12:00。舊段落要保留，歷史集數靠它判斷。
+  - 工具：`ruleFor(date)`、`isReleaseDay`、`airTimeOf`、`releaseDaysInRange`（排程表與結算集數）、`nextReleaseDay`、`ruleLabel(currentRule())`（畫面文字）。不要再寫死星期幾。
+  - 「已上線／結案」＝現在的台北時間 `nowStr()` 已過「上線日＋上線時間」（`isAired`）。週四中午前那集還不算結案。
+  - 管理者首頁的 `shiftBanner`：找出還沒上線、但不在規定星期的集數，一鍵移到下一個上線日（截止日不動），並同步日曆；這會照常觸發「時程變更」通知。
 - **收入**：報價是未稅金額。多集合作的報價平均分到每一集，依各集上線月份算進每月收入。夏躺／播客煮的比例取 `settings.shareRatio`，預設 50。
 - **薪資結算**（每季，季度照月曆切：1–3、4–6、7–9、10–12 月；預設顯示上一季）：
   1. 收入：只算「已入帳」的夏躺分潤，依「入帳日」決定歸哪一季。
-  2. 剪輯費 = 本季集數 × `editFee`（預設 3000）。集數預設是本季週三的數量，可以手動覆寫。
+  2. 剪輯費 = 本季集數 × `editFee`（預設 3000）。集數預設是本季上線日的數量（依上線星期規則分段計算，例如 2026 第 4 季＝10 個週三＋4 個週四），可以手動覆寫。
   3. 盈餘 = 收入 − 剪輯費 − 其他支出；盈餘大於 0 才均分（`splitCount`，預設 2）。
   4. 曼達應付 = 剪輯費 + 均分；管理者應得 = 均分。
   5. 盈餘小於或等於 0 時，顯示「本季不分配」，曼達仍然領全額剪輯費。
@@ -144,7 +148,7 @@ Cloud Functions（functions/，Node 22，第 2 代，asia-east1）
 - 瀏覽器用 Google Identity Services 的 token client 取得權杖（範圍 `calendar.events`），用的是 Firebase 自動建立的 Web OAuth 用戶端。
   - 這個 OAuth 用戶端的「已授權 JavaScript 來源」必須包含正式網址（https://xiatang-board.web.app，目前已加）。
   - OAuth 應用程式沒有送 Google 驗證，所以使用者第一次會看到「未經驗證的應用程式」，按「進階」再「前往」就能繼續。人數上限 100。
-- 每一集建立 3 個全天事件：【上線】、【口播稿截止】、【初剪截止】。事件 ID 存在 `episodes[].cal`。
+- 每一集建立 3 個全天事件：【上線 12:00】（時間取自上線星期規則）、【口播稿截止】、【初剪截止】。事件 ID 存在 `episodes[].cal`。
   - 修改合作時用 PUT 更新；事件不見了就重建。
   - 刪除集數或合作時，一併刪掉事件。
 - 存檔的人必須有這個日曆的「變更活動」權限，否則會顯示錯誤，但合作本身照樣存檔。
@@ -196,11 +200,12 @@ Cloud Functions（functions/，Node 22，第 2 代，asia-east1）
   - 使用者代號：u1 管理者、u2 夏躺人員、u3 播客煮、u4 待開通。
   - 假資料寫在 `tests/ui_smoke.py` 的 `seed` 裡。
 - 要測互動（填表、按按鈕）時，照同樣方式寫 Playwright 腳本：`page.click` / `fill`，再讀 `window.__store` 驗證寫進去的資料。
+- `python3 tests/release_day_test.py`：上線星期規則的互動測試（用 Playwright 的 `page.clock` 固定時間，測中午前後的結案判斷、排程表、表單、一鍵改到週四）。改到日期相關的程式後要跑一次。
 - 推播和日曆無法在本機測，要上線後請使用者用真的手機或帳號測。
 
 ## 目前狀態與待辦
 
-- 第一到第三輪功能都已上線：
+- 第一到第四輪功能都已上線（第四輪：2026/12/10 起改為每週四 12:00 上線，上線星期可在設定調整）：
   - 合作、排程、收入、結算、帳號、連結、日曆同步。
   - 發票欄位、小鈴鐺、推播。
 - 推播還沒在真的手機上驗證過（等使用者回報）。
